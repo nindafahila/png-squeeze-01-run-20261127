@@ -251,25 +251,52 @@ class Matcher {
     this.prev[i & (WSIZE - 1)] = this.head[h];
     this.head[h] = i;
   }
-  // Longest match at i within [i, end), distance <= 32768. Returns [len, dist].
-  longest(data: Uint8Array, i: number, end: number): [number, number] {
+  // Longest match at i within [i, end), distance <= 32768, as a Pareto frontier of
+  // (length, distance) points: for each length, the smallest distance achieving it.
+  // Writes up to 4 points, sorted by length ascending, into ptsLen/ptsDist at idx*4
+  // (a length of 0 marks an absent point), and returns the longest length found.
+  //
+  // The chain is walked most-recent-first, so distances strictly increase along the
+  // walk. A candidate (L, D) is dominated exactly when an earlier candidate has
+  // length >= L (its distance is then <= D). So the frontier is precisely the
+  // record-breakers: candidates whose length beats every earlier candidate's. The
+  // `len > bestLen` test below already is that test, so the frontier costs nothing
+  // extra to track. When it exceeds 4 points the second-shortest is dropped,
+  // keeping the smallest-distance point and the longest ones.
+  longest(data: Uint8Array, i: number, end: number, ptsLen: Uint16Array, ptsDist: Uint16Array, idx: number): number {
     const maxLen = Math.min(258, end - i);
-    if (maxLen < 3 || i + 2 >= end) return [0, 0];
+    if (maxLen < 3 || i + 2 >= end) return 0;
     const h = this.hash(data, i);
     let cur = this.head[h];
     let bestLen = 0;
-    let bestDist = 0;
     const limit = i - WSIZE;
     let chain = 512;
     const d0 = data[i];
     const d1 = data[i + 1];
+    // Frontier points are written straight into the flat arrays (no allocation):
+    // record-breakers arrive in increasing-length order, so they land sorted.
+    let npts = 0;
     while (cur > limit && chain-- > 0) {
       if (data[cur] === d0 && data[cur + 1] === d1) {
         let len = 2;
         while (len < maxLen && data[cur + len] === data[i + len]) len++;
-        if (len > bestLen) {
+        if (len >= 3 && len > bestLen) {
+          const dist = i - cur;
+          if (npts < 4) {
+            ptsLen[idx * 4 + npts] = len;
+            ptsDist[idx * 4 + npts] = dist;
+            npts++;
+          } else {
+            // Over cap: drop the second-shortest point, keep the smallest-distance
+            // point and the longest ones, append the new record-breaker last.
+            ptsLen[idx * 4 + 1] = ptsLen[idx * 4 + 2];
+            ptsDist[idx * 4 + 1] = ptsDist[idx * 4 + 2];
+            ptsLen[idx * 4 + 2] = ptsLen[idx * 4 + 3];
+            ptsDist[idx * 4 + 2] = ptsDist[idx * 4 + 3];
+            ptsLen[idx * 4 + 3] = len;
+            ptsDist[idx * 4 + 3] = dist;
+          }
           bestLen = len;
-          bestDist = i - cur;
           if (len >= maxLen) break;
           if (len >= 32) break;
           if (len >= 8) chain = Math.min(chain, 64);
@@ -277,7 +304,7 @@ class Matcher {
       }
       cur = this.prev[cur & (WSIZE - 1)];
     }
-    return bestLen >= 3 ? [bestLen, bestDist] : [0, 0];
+    return bestLen;
   }
 }
 
@@ -291,8 +318,8 @@ function optimalParse(
   data: Uint8Array,
   start: number,
   end: number,
-  matchLen: Uint16Array,
-  matchDist: Uint16Array,
+  ptsLen: Uint16Array,
+  ptsDist: Uint16Array,
   litCost: Uint8Array,
   lenCost: Uint16Array,
   distCost: Uint16Array,
@@ -311,18 +338,29 @@ function optimalParse(
       cost[i + 1] = lc;
       plen[i + 1] = 0;
     }
-    const ml = matchLen[i];
-    if (ml >= 3) {
-      const base = c + distCost[matchDist[i]];
-      const maxL = Math.min(ml, n - i);
-      for (let len = 3; len <= maxL; len++) {
-        const nc = base + lenCost[len];
-        if (nc < cost[i + len]) {
-          cost[i + len] = nc;
-          plen[i + len] = len;
-          pdist[i + len] = matchDist[i];
+    // Matches: walk the frontier points at i (sorted by length ascending); each
+    // point's distance covers every length up to its length that no shorter point
+    // covers, at the smallest distance achieving that length.
+    const pbase = i * 4;
+    let prevL = 2;
+    for (let k = 0; k < 4; k++) {
+      const L = ptsLen[pbase + k];
+      if (L === 0) break;
+      const maxL = Math.min(L, n - i);
+      if (maxL > prevL) {
+        const base = c + distCost[ptsDist[pbase + k]];
+        const dk = ptsDist[pbase + k];
+        for (let len = prevL + 1; len <= maxL; len++) {
+          const nc = base + lenCost[len];
+          if (nc < cost[i + len]) {
+            cost[i + len] = nc;
+            plen[i + len] = len;
+            pdist[i + len] = dk;
+          }
         }
       }
+      prevL = L;
+      if (L >= n - i) break;
     }
   }
   const lens = new Uint16Array(n);
@@ -537,21 +575,19 @@ export function deflateZlib(data: Uint8Array): Uint8Array {
     const bn = end - pos;
     // Match finding for this block (insert positions as we go, so later blocks
     // can still match into earlier ones).
-    const matchLen = new Uint16Array(bn);
-    const matchDist = new Uint16Array(bn);
+    const ptsLen = new Uint16Array(bn * 4);
+    const ptsDist = new Uint16Array(bn * 4);
     for (let i = 0; i < bn; i++) {
       const p = pos + i;
       if (p + 2 < end) {
-        const [l, d] = matcher.longest(data, p, end);
-        matchLen[i] = l;
-        matchDist[i] = d;
+        matcher.longest(data, p, end, ptsLen, ptsDist, i);
         matcher.insert(data, p);
       } else if (p + 2 < n) {
         matcher.insert(data, p);
       }
     }
     // Iteration 1: fixed-Huffman costs.
-    let parse = optimalParse(data, pos, end, matchLen, matchDist, FIXED_LIT_COST, lenCostFixed, distCostFixed);
+    let parse = optimalParse(data, pos, end, ptsLen, ptsDist, FIXED_LIT_COST, lenCostFixed, distCostFixed);
     // Iteration 2: dynamic-Huffman costs from iteration 1's parse.
     const litFreq = new Uint32Array(288);
     const distFreq = new Uint32Array(30);
@@ -582,7 +618,7 @@ export function deflateZlib(data: Uint8Array): Uint8Array {
     for (let l = 3; l <= 258; l++) lenCost2[l] = (litLen2[LEN_SYM[l]] === 0 ? FIXED_LIT_COST[LEN_SYM[l]] : litLen2[LEN_SYM[l]]) + LEN_SYM_EXTRA[l];
     const distCost2 = new Uint16Array(32769);
     for (let d = 1; d <= 32768; d++) distCost2[d] = (distLen2[DIST_SYM[d]] === 0 ? FIXED_DIST_COST[DIST_SYM[d]] : distLen2[DIST_SYM[d]]) + DIST_SYM_EXTRA[d];
-    parse = optimalParse(data, pos, end, matchLen, matchDist, litCost2, lenCost2, distCost2);
+    parse = optimalParse(data, pos, end, ptsLen, ptsDist, litCost2, lenCost2, distCost2);
     // Emit the block, dynamic or fixed, whichever is smaller.
     const last = end === n;
     const block = buildBlock(data, pos, end, parse);
